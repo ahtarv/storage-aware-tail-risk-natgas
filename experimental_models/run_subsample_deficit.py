@@ -27,9 +27,12 @@ WINDOW = 1260; REFIT = 252; Q = 0.99; ALPHA = 0.01; KAPPA = 0.25; GPD_Q = 0.90
 
 
 def fz_score(var_t, es_t, loss_t, alpha):
-    V = np.asarray(var_t); E = np.maximum(np.asarray(es_t), 1e-8); L = np.asarray(loss_t)
+    """Patton-Ziegel-Chen (2019) / Fissler-Ziegel (2016) zero-homogeneous joint (VaR, ES) score."""
+    V = np.asarray(var_t, dtype=float)
+    E = np.maximum(np.asarray(es_t, dtype=float), 1e-6)
+    L = np.asarray(loss_t, dtype=float)
     hit = (L > V).astype(float)
-    return (hit - alpha)*V - hit*L + E + (1/E)*hit*(L-V)**2/(2*alpha) - np.log(E)
+    return (hit * (L - V)) / (alpha * E) + (V / E) + np.log(E) - 1.0
 
 
 def newey_west_dm(s_new, s_bm):
@@ -54,40 +57,47 @@ def main():
     ta_es  = np.full(n_test, np.nan)
     tg_var = np.full(n_test, np.nan)
     tg_es  = np.full(n_test, np.nan)
+    ta_sigma = np.full(n_test, np.nan)
+    tg_sigma = np.full(n_test, np.nan)
     ta_gpd = None; tg_fit = None
 
-    for t in range(n_test):
+    for t in range(0, n_test, REFIT):
         abs_t = WINDOW + t
-        if t % REFIT == 0:
-            w = df.iloc[abs_t-WINDOW:abs_t]
-            print(f"  refit t={t:4d}  {df.iloc[abs_t-WINDOW]['date'].date()} - {df.iloc[abs_t-1]['date'].date()}")
-            try:
-                ta_fit = ta_model.fit(r=w.log_return.values, d_t=w.d_t.values,
-                                      r_lag=w.r_lag.values, s_lag=w.s_lag.values)
-                ta_gpd = fit_pot_gpd(ta_fit.ell, threshold_quantile=GPD_Q)
-            except Exception as e: print(f"    TA fail: {e}")
-            try:
-                tg_fit = fit_student_t_gjr_garch(w.log_return.values, w.r_lag.values)
-            except Exception as e: print(f"    TG fail: {e}")
+        b_end = min(n_test, t + REFIT)
+        abs_end = WINDOW + b_end
+        w = df.iloc[abs_t - WINDOW : abs_t]
+        print(f"  refit t={t:4d}  {df.iloc[abs_t - WINDOW]['date'].date()} - {df.iloc[abs_t - 1]['date'].date()}")
+        try:
+            ta_fit = ta_model.fit(r=w.log_return.values, d_t=w.d_t.values,
+                                  r_lag=w.r_lag.values, s_lag=w.s_lag.values)
+            ta_gpd = fit_pot_gpd(ta_fit.ell, threshold_quantile=GPD_Q)
+        except Exception as e: print(f"    TA fail: {e}")
+        try:
+            tg_fit = fit_student_t_gjr_garch(w.log_return.values, w.r_lag.values)
+        except Exception as e: print(f"    TG fail: {e}")
 
-        win = df.iloc[abs_t-WINDOW:abs_t+1]
+        blk = df.iloc[abs_t:abs_end]
         if ta_model.result_ is not None and ta_gpd is not None:
             try:
-                mu_a, sig_a, _, _ = ta_model.filter_series(r=win.log_return.values,
-                    d_t=win.d_t.values, r_lag=win.r_lag.values, s_lag=win.s_lag.values)
-                res = conditional_var_es_and_leverage(np.array([mu_a[-1]]),
-                    np.array([sig_a[-1]]), ta_gpd, q=Q, kappa=KAPPA)
-                ta_var[t] = res["var_t"][0]; ta_es[t] = res["es_t"][0]
-            except: pass
+                mu_a, sig_a, _, _ = ta_model.filter_series(
+                    r=blk.log_return.values, d_t=blk.d_t.values,
+                    r_lag=blk.r_lag.values, s_lag=blk.s_lag.values
+                )
+                ta_sigma[t:b_end] = sig_a
+                res = conditional_var_es_and_leverage(mu_a, sig_a, ta_gpd, q=Q, kappa=KAPPA)
+                ta_var[t:b_end] = res["var_t"]; ta_es[t:b_end] = res["es_t"]
+            except Exception as e:
+                print(f"    TA filter fail: {e}")
         if tg_fit is not None:
             try:
-                mu_a, sig_a, _, _ = filter_plain_garch_series(tg_fit,
-                    win.log_return.values, win.r_lag.values)
-                v, e = student_t_var_es(np.array([mu_a[-1]]), np.array([sig_a[-1]]),
-                                        float(tg_fit.nu), Q)
-                tg_var[t] = v[0]; tg_es[t] = e[0]
-            except: pass
-        if (t+1) % 1000 == 0: print(f"    ... {t+1}/{n_test}")
+                mu_a, sig_a, _, _ = filter_plain_garch_series(
+                    tg_fit, blk.log_return.values, blk.r_lag.values
+                )
+                tg_sigma[t:b_end] = sig_a
+                v, e = student_t_var_es(mu_a, sig_a, float(tg_fit.nu), Q)
+                tg_var[t:b_end] = v; tg_es[t:b_end] = e
+            except Exception as e:
+                print(f"    TG filter fail: {e}")
 
     dates  = pd.to_datetime(df.iloc[WINDOW:]["date"].values)
     losses = df.iloc[WINDOW:]["loss"].values
@@ -100,10 +110,10 @@ def main():
     lines.append(f"\n=== 2013-2026 Subsample Backtest (storage-active, n={mask_2013.sum()}) ===")
     lines.append(f"{'Model':<26} {'Exc.Rate':>9} {'p_uc':>8} {'p_cc':>8} {'MF_p':>8} {'Z2_p':>8}")
     lines.append("-" * 70)
-    for name, v, e in [("t-Asym-Storage-EVT", ta_var, ta_es),
-                        ("Student-t GJR",      tg_var, tg_es)]:
+    for name, v, e, sig in [("t-Asym-Storage-EVT", ta_var, ta_es, ta_sigma),
+                            ("Student-t GJR",      tg_var, tg_es, tg_sigma)]:
         valid = mask_2013 & np.isfinite(v) & np.isfinite(e) & np.isfinite(losses)
-        bt = evaluate_model_backtests(losses[valid], v[valid], e[valid], alpha=ALPHA, n_boot=1000)
+        bt = evaluate_model_backtests(losses[valid], v[valid], e[valid], alpha=ALPHA, sigma=sig[valid], n_boot=1000)
         lines.append(
             f"  {name:<24} {bt['exceedance_rate']:>9.4f} {bt['p_uc']:>8.4f} "
             f"{bt['p_cc']:>8.4f} {bt['mf_p_onesided']:>8.4f} {bt['z2_p_twosided']:>8.4f}"
@@ -122,6 +132,23 @@ def main():
         lines.append("  -> t-Asym-Storage-EVT SIGNIFICANTLY BETTER in deficit regime")
     else:
         lines.append("  -> No significant difference in deficit regime")
+
+    # --- High-volatility non-deficit placebo DM test (addresses conditionality critique) ---
+    mask_nondef = mask_2013 & (s_lags >= 0.0) & np.isfinite(ta_var) & np.isfinite(tg_var) & np.isfinite(losses) & np.isfinite(tg_sigma)
+    if mask_nondef.sum() > 50:
+        n_def = int(mask_def.sum())
+        nondef_idx = np.where(mask_nondef)[0]
+        # Top-N highest Student-t GJR conditional volatility days when storage is in surplus/neutral
+        top_k = min(n_def, len(nondef_idx))
+        high_vol_idx = nondef_idx[np.argsort(tg_sigma[nondef_idx])[-top_k:]]
+        high_vol_idx = np.sort(high_vol_idx)
+        sc_ta_p = fz_score(ta_var[high_vol_idx], ta_es[high_vol_idx], losses[high_vol_idx], ALPHA)
+        sc_tg_p = fz_score(tg_var[high_vol_idx], tg_es[high_vol_idx], losses[high_vol_idx], ALPHA)
+        dm_p_stat, dm_p_val = newey_west_dm(sc_ta_p, sc_tg_p)
+        lines.append(f"\n=== Placebo Split: High-Volatility Non-Deficit Days (s_lag >= 0, n={top_k}) ===")
+        lines.append(f"  Mean FZ (t-Asym-Storage-EVT): {np.nanmean(sc_ta_p):.6f}")
+        lines.append(f"  Mean FZ (Student-t GJR):       {np.nanmean(sc_tg_p):.6f}")
+        lines.append(f"  DM stat: {dm_p_stat:+.4f}   p (1-sided): {dm_p_val:.4f}")
 
     # --- Full-period DM for reference ---
     mask_full = np.isfinite(ta_var) & np.isfinite(tg_var) & np.isfinite(losses)

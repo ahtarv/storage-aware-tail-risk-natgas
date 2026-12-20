@@ -1,24 +1,70 @@
-﻿# Code Repository — Storage-Aware Tail Risk Measurement for Natural Gas
+# Storage-Aware Tail Risk Measurement for Natural Gas
+### A GJR-GARCH-EVT Approach with Asymmetric Conditioning
 
-## Structure
+**QRD 2027 — IITB-Citadel Securities Quantitative Research Lab, IIT Bombay**
+Submission: December 2026
 
-**Data files** (in `data/`):
-- `fred_dhhngsp.csv` — FRED DHHNGSP daily Henry Hub spot prices
-- `eia_nymex_futures.csv` — EIA front-month NYMEX futures
-- `eia_storage_lower48.csv` — EIA weekly Lower-48 working gas storage
+---
 
-**Core model implementations**:
-- `gjr_garch_storage.py` — Gaussian asymmetric storage GJR-GARCH (Table 2)
-- `student_t_asym_storage_gjr.py` — Student-t asymmetric storage GJR-GARCH (Tables 3-5)
-- `evt_gpd_es.py` — POT-GPD EVT tail fitting, VaR/ES computation
-- `benchmarks.py` — Normal-GARCH, Student-t GJR, Plain GARCH-EVT, HS-250
-- `backtests.py` — Kupiec, Christoffersen, McNeil-Frey, Acerbi-Szekely tests
+## Overview
 
-**Experimental models**:
-- `asym_storage_gjr.py` — Gaussian version (used for Table 2)
-- `run_full_horse_race.py` — Rolling backtest script that produces Tables 3-5
+This repository contains all code, data, and results for the paper
+*"Storage-Aware Tail Risk Measurement for Natural Gas: A GJR-GARCH-EVT
+Approach with Asymmetric Conditioning"*.
 
-## Reproducing the results
+The core contribution is **t-Asym-Storage-EVT**, a conditional tail-risk model
+that embeds weekly EIA storage z-scores asymmetrically into a Student-t
+GJR-GARCH variance equation, combined with a Peaks-Over-Threshold Generalised
+Pareto Distribution tail model.
+
+Key findings:
+- Storage conditioning is statistically significant in the 2013–2026 storage-active sample (θ_p, p = 0.006 under Student-t; Gaussian LR = 6.91, p = 0.009)
+- Rolling re-estimation (5-year window, annual refit) is necessary for proper VaR/ES coverage
+- **t-Asym-Storage-EVT** is the only EVT model passing Kupiec, Christoffersen, McNeil–Frey, and Acerbi–Szekely Z2 tests at both q = 0.99 and q = 0.995
+- Statistically dominates HS-250, Storage-GJR-EVT, and Normal-GARCH (q = 0.995) under the strictly consistent Patton–Ziegel–Chen (2019) / Fissler–Ziegel scoring rule
+
+---
+
+## Repository Structure
+
+```
+.
+├── data/
+│   ├── fetch_data.py           # Download raw data from FRED and EIA (no API key needed)
+│   ├── build_features.py       # Build daily spliced series and Thursday-aligned storage z-scores
+│   ├── raw/                    # Raw CSVs (included for reproducibility)
+│   └── processed/              # features_daily.csv (8,158 rows, 1994–2026)
+│
+├── src/
+│   ├── gjr_garch_storage.py    # StorageGJRGARCH model (Gaussian, symmetric)
+│   ├── evt_gpd_es.py           # POT-GPD fitting, VaR/ES, leverage bounds
+│   ├── benchmarks.py           # Normal-GARCH, Student-t GJR, HS-250, Plain GARCH-EVT
+│   └── backtests.py            # Kupiec, Christoffersen, McNeil-Frey, Acerbi-Szekely tests
+│
+├── experiments/
+│   ├── run_main_comparison.py  # Fixed-window 5-model backtest
+│   └── run_stress_episodes.py  # Amaranth 2006, 2008 crisis, Winter Storm Uri figures
+│
+├── experimental_models/        # Model extensions and final horse race
+│   ├── student_t_asym_storage_gjr.py  # FINAL MODEL: t-Asym-Storage-EVT
+│   ├── asym_storage_gjr.py            # Gaussian asymmetric storage model
+│   ├── seasonal_gjr.py                # Seasonal volatility multiplier
+│   ├── diebold_mariano.py             # Fissler-Ziegel DM test
+│   ├── run_rolling_comparison.py      # Rolling backtest (5 models)
+│   └── run_full_horse_race.py         # 6-model horse race + DM tests (MAIN RESULTS)
+│
+├── results/                    # All output figures and CSV tables
+├── notebooks/
+│   └── threshold_and_diagnostics.ipynb  # Mean Excess plot, GPD diagnostics
+├── paper/
+│   ├── main.tex                # Full paper LaTeX source
+│   └── references.bib          # Bibliography
+└── requirements.txt
+```
+
+---
+
+## Quickstart
 
 ### 1. Install dependencies
 
@@ -26,94 +72,93 @@
 pip install -r requirements.txt
 ```
 
-### 2. Build the processed feature file
-
-The processed feature file `features_daily.csv` with log returns, Fourier seasonality,
-and storage z-scores needs to be built from the raw data. This file should be in
-`data/processed/features_daily.csv` relative to the main workspace.
-
-If starting fresh, you need to:
-1. Run `fetch_data.py` to pull raw data (if not already present)
-2. Build the feature engineering pipeline that creates:
-   - Log returns from spliced spot+futures series
-   - Fourier terms d_t with K=2 harmonics (252-day year)
-   - Storage z-score S_{t-1} with 3-year same-week burn-in
-
-### 3. Run the horse race
+### 2. Fetch raw data (optional — raw CSVs already included)
 
 ```bash
-python run_full_horse_race.py
+python data/fetch_data.py
 ```
 
-This produces:
-- `horse_race_backtest_q990.csv` (Table 3, q=0.99)
-- `horse_race_backtest_q995.csv` (Table 3, q=0.995)
-- `horse_race_dm_q990.csv` (Table 5, q=0.99)
-- `horse_race_dm_q995.csv` (Table 5, q=0.995)
-- `stress_uri_2021.png` (Figure 1)
-- `horse_race_es_comparison.png` (Figure 2)
+### 3. Build features
 
-### 4. Reproduce Table 2 parameter estimates
-
-```python
-from asym_storage_gjr import AsymStorageGJRGARCH
-import pandas as pd
-import numpy as np
-
-df = pd.read_csv('../data/processed/features_daily.csv', parse_dates=['date'])
-df = df.dropna(subset=['log_return','r_lag','d_t','s_lag']).sort_values('date').reset_index(drop=True)
-
-cut = int(np.floor(0.70 * len(df)))
-train = df.iloc[:cut]
-
-model = AsymStorageGJRGARCH()
-fit = model.fit(r=train.log_return.values, d_t=train.d_t.values,
-                r_lag=train.r_lag.values, s_lag=train.s_lag.values)
-
-print("Parameters:", fit.params)
-print("Robust SE:", fit.se_robust)
-print("p-values:", fit.p_values)
+```bash
+python data/build_features.py
 ```
 
-## Rolling estimation protocol
+### 4. Run the main horse race (rolling estimation, all 6 models)
 
-- Window size: W = 1,260 days (~5 years)
-- Refit interval: τ = 252 days (~1 year)
-- Rolling test period: 5,226 observations (2002-07-31 to 2026-12-08)
-- GPD threshold: 90th percentile of standardized losses
-- Confidence levels: q ∈ {0.99, 0.995}
-
-## Key notes
-
-- Storage z-score S_{t-1} is zero before 2013-01-01 (EIA data starts 2010, 3-year burn-in needed)
-- Pre-1997 futures are scaled by 1.146 (spot/futures ratio on 1997-01-07)
-- All results use Bollerslev-Wooldridge robust standard errors
-- Student-t innovations use constrained nu ∈ [2.1, 30]
-- GPD shape parameter xi is constrained to [-0.95, 0.99]
-
-## File manifest
-
+```bash
+python experimental_models/run_full_horse_race.py
 ```
-code_repository/
-├── README.md
-├── requirements.txt
-├── data/
-│   ├── fred_dhhngsp.csv
-│   ├── eia_nymex_futures.csv
-│   └── eia_storage_lower48.csv
-├── asym_storage_gjr.py          # Gaussian model (Table 2)
-├── student_t_asym_storage_gjr.py # Student-t model (Tables 3-5)
-├── gjr_garch_storage.py          # Shared variance filter
-├── evt_gpd_es.py                 # POT-GPD tail model
-├── benchmarks.py                 # Competing models
-├── backtests.py                  # Coverage/ES tests
-├── diebold_mariano.py            # DM test implementation
-├── run_full_horse_race.py        # Main script → Tables 3-5, Figures 1-2
-└── run_subsample_deficit.py      # Subsample DM test (Table 5 bottom)
+
+This produces the main backtest tables and Fissler–Ziegel scoring results
+in `experimental_models/results/`.
+
+### 5. Run stress episode analysis
+
+```bash
+python experiments/run_stress_episodes.py
 ```
+
+Produces four-panel figures for Amaranth 2006, 2008 Crisis, and Winter Storm Uri.
+
+### 6. Open the diagnostics notebook
+
+```bash
+jupyter notebook notebooks/threshold_and_diagnostics.ipynb
+```
+
+---
+
+## Data Sources
+
+| Dataset | Source | Coverage |
+|---|---|---|
+| Henry Hub spot price | [FRED DHHNGSP](https://fred.stlouisfed.org/series/DHHNGSP) | 1997–2026 |
+| NYMEX front-month futures | [EIA rngc1d](https://www.eia.gov/dnav/ng/hist/rngc1d.htm) | 1994–2024 |
+| Lower-48 working gas storage | [EIA nw2_epg0_swo_r48_bcfw](https://www.eia.gov/dnav/ng/hist/nw2_epg0_swo_r48_bcfw.htm) | 2010–2026 |
+
+No API keys required. All data is fetched from public EIA and FRED endpoints.
+
+---
+
+## Key Results
+
+### Coverage tests (rolling, q = 0.99, n = 6,898)
+
+| Model | Exc. Rate | Kupiec p | CC p | MF p | Z2 p |
+|---|---|---|---|---|---|
+| HS-250 | 1.49% | 0.000 ❌ | 0.000 ❌ | 0.064 ✓ | 0.002 ❌ |
+| Normal-GARCH | 1.29% | 0.020 ❌ | 0.021 ❌ | 0.000 ❌ | 0.003 ❌ |
+| Student-t GJR | 0.90% | 0.390 ✓ | 0.394 ✓ | 0.865 ✓ | 0.252 ✓ |
+| Plain GARCH-EVT | 1.23% | 0.061 ✓ | 0.060 ✓ | 0.206 ✓ | 0.063 ✓ |
+| Storage-GJR-EVT | 1.15% | 0.236 ✓ | 0.198 ✓ | 0.040 ❌ | 0.155 ✓ |
+| **t-Asym-Storage-EVT** | **1.13%** | **0.285 ✓** | **0.231 ✓** | **0.141 ✓** | **0.209 ✓** |
+
+### Diebold–Mariano (Patton–Ziegel–Chen / Fissler–Ziegel score)
+
+| Benchmark | q = 0.99 DM (p) | q = 0.995 DM (p) |
+|---|---|---|
+| vs HS-250 | +4.18 (<0.001) | +3.85 (<0.001) |
+| vs Normal-GARCH | +1.41 (0.080) | +1.86 (0.031) |
+| vs Storage-GJR-EVT | +2.16 (0.015) | +1.96 (0.025) |
+
+---
+
+## Requirements
+
+- Python 3.9+
+- See `requirements.txt` for full package list
+- Key packages: `numpy`, `pandas`, `scipy`, `matplotlib`, `statsmodels`
+
+---
 
 ## Citation
 
-If you use this code, please cite:
+If you use this code or results, please cite:
 
-Patil, A. K. (2026). Storage-Aware Tail Risk Measurement for Natural Gas: A GJR-GARCH-EVT Approach with Asymmetric Conditioning. QRD 2027 — IITB-Citadel Securities Quantitative Research Lab.
+```
+Patil, Atharv Kamlesh. Storage-Aware Tail Risk Measurement for Natural Gas:
+A GJR-GARCH-EVT Approach with Asymmetric Conditioning.
+Department of Information Technology, Dwarkadas J. Sanghvi College of Engineering.
+QRD 2027, December 2026.
+```

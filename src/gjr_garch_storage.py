@@ -173,7 +173,14 @@ class StorageGJRGARCH:
         var_ols = float(np.var(eps_ols, ddof=7))
         var_ols = max(var_ols, 1e-6)
 
-        def objective(p: np.ndarray) -> float:
+        def _unpack(u: np.ndarray) -> np.ndarray:
+            p = u.copy()
+            p[7] *= var_ols    # omega
+            p[11] *= var_ols   # theta
+            return p
+
+        def objective(u: np.ndarray) -> float:
+            p = _unpack(u)
             omega, alpha, gamma, beta, theta = p[7:]
             if omega <= 1e-10 or alpha < 0.0 or beta < 0.0 or theta < 0.0:
                 return 1e12
@@ -185,31 +192,31 @@ class StorageGJRGARCH:
             val = float(np.sum(nll_vec))
             return val if np.isfinite(val) else 1e12
 
-        # Bounds: mean params unconstrained [-1, 1], variance params bounded
+        # Bounds: mean params unconstrained [-1, 1], variance params O(1)-scaled
         bounds = [(-1.0, 1.0)] * 7 + [
-            (1e-9, var_ols * 5.0),  # omega
+            (1e-6, 5.0),            # omega / var_ols
             (0.0, 0.50),            # alpha
             (-0.40, 0.50),          # gamma (signed; constrained by alpha + gamma >= 0)
             (0.0, 0.995),           # beta
-            (0.0, var_ols * 5.0),   # theta
+            (0.0, 5.0),             # theta / var_ols
         ]
 
         constraints = [
-            {"type": "ineq", "fun": lambda p: p[8] + p[9]},  # alpha + gamma >= 0
-            {"type": "ineq", "fun": lambda p: 0.998 - (p[8] + p[10] + 0.5 * p[9])},
+            {"type": "ineq", "fun": lambda u: u[8] + u[9]},  # alpha + gamma >= 0
+            {"type": "ineq", "fun": lambda u: 0.998 - (u[8] + u[10] + 0.5 * u[9])},
         ]
 
         starts = [
-            np.concatenate([psi_ols, [0.05 * var_ols, 0.08, 0.02, 0.85, 0.02 * var_ols]]),
-            np.concatenate([psi_ols, [0.03 * var_ols, 0.10, -0.04, 0.86, 0.05 * var_ols]]),
-            np.concatenate([psi_ols, [0.08 * var_ols, 0.12, 0.05, 0.78, 0.01 * var_ols]]),
+            np.concatenate([psi_ols, [0.05, 0.08, 0.02, 0.85, 0.02]]),
+            np.concatenate([psi_ols, [0.03, 0.10, -0.04, 0.86, 0.05]]),
+            np.concatenate([psi_ols, [0.08, 0.12, 0.05, 0.78, 0.01]]),
         ]
 
         best_res = None
-        for x0 in starts:
+        for u0 in starts:
             res = minimize(
                 objective,
-                x0=x0,
+                x0=u0,
                 method="SLSQP",
                 bounds=bounds,
                 constraints=constraints,
@@ -218,7 +225,7 @@ class StorageGJRGARCH:
             if best_res is None or res.fun < best_res.fun:
                 best_res = res
 
-        p_hat = best_res.x.copy()
+        p_hat = _unpack(best_res.x)
         psi_hat = p_hat[:7]
         omega, alpha, gamma, beta, theta = p_hat[7:]
 
